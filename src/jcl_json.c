@@ -1,21 +1,24 @@
 #define JSMN_STRICT
-#include "jsmn.h"  /* implementation */
+#include "jsmn.h" /* implementation */
 
 #include "jcl_json.h"
 
 #include <string.h>
 
-
 /* ------------------------------------------------------------------ */
 /* Writer                                                              */
 
-static void put(jw_t *w, const char *s, size_t n)
-{
-    if (w->err) {
+static inline void flag(jw_t *w, uint8_t f, bool on) {
+    if (on) w->flags |= f;
+    else w->flags &= (uint8_t)~f;
+}
+
+static void put(jw_t *w, const char *s, size_t n) {
+    if (jw_failed(w)) {
         return;
     }
-    if (n > w->cap - w->len - 1) {
-        w->err = true;
+    if (n > (size_t)(w->cap - w->len - 1)) {
+        w->flags |= JW_F_ERR;
         return;
     }
     memcpy(w->buf + w->len, s, n);
@@ -23,48 +26,56 @@ static void put(jw_t *w, const char *s, size_t n)
     w->buf[w->len] = '\0';
 }
 
-static void putc_(jw_t *w, char c)
-{
-    put(w, &c, 1);
-}
+static void putc_(jw_t *w, char c) { put(w, &c, 1); }
 
-static void pre_value(jw_t *w)
-{
-    if (w->after_key) {
-        w->after_key = false;
-    } else if (w->comma) {
+static void pre_value(jw_t *w) {
+    if (w->flags & JW_F_KEY) {
+        flag(w, JW_F_KEY, false);
+    } else if (w->flags & JW_F_COMMA) {
         putc_(w, ',');
     }
 }
 
-void jw_init(jw_t *w, char *buf, size_t cap)
-{
+void jw_init(jw_t *w, char *buf, size_t cap) {
     memset(w, 0, sizeof(*w));
     w->buf = buf;
-    w->cap = cap;
+    w->cap = (uint16_t)(cap > 0xffff ? 0xffff : cap);
     if (cap) {
         buf[0] = '\0';
     } else {
-        w->err = true;
+        w->flags = JW_F_ERR;
     }
 }
 
-void jw_obj(jw_t *w)      { pre_value(w); putc_(w, '{'); w->comma = false; }
-void jw_obj_end(jw_t *w)  { putc_(w, '}'); w->comma = true; }
-void jw_arr(jw_t *w)      { pre_value(w); putc_(w, '['); w->comma = false; }
-void jw_arr_end(jw_t *w)  { putc_(w, ']'); w->comma = true; }
+void jw_obj(jw_t *w) {
+    pre_value(w);
+    putc_(w, '{');
+    flag(w, JW_F_COMMA, false);
+}
+void jw_obj_end(jw_t *w) {
+    putc_(w, '}');
+    flag(w, JW_F_COMMA, true);
+}
+void jw_arr(jw_t *w) {
+    pre_value(w);
+    putc_(w, '[');
+    flag(w, JW_F_COMMA, false);
+}
+void jw_arr_end(jw_t *w) {
+    putc_(w, ']');
+    flag(w, JW_F_COMMA, true);
+}
 
-static void raw_str(jw_t *w, const char *s)
-{
+static void raw_str(jw_t *w, const char *s) {
     static const char hex[] = "0123456789abcdef";
     putc_(w, '"');
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
         if (c == '"' || c == '\\') {
-            char e[2] = { '\\', (char)c };
+            char e[2] = {'\\', (char)c};
             put(w, e, 2);
         } else if (c < 0x20) {
-            char e[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf] };
+            char e[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf]};
             put(w, e, 6);
         } else {
             putc_(w, (char)c);
@@ -73,25 +84,22 @@ static void raw_str(jw_t *w, const char *s)
     putc_(w, '"');
 }
 
-void jw_key(jw_t *w, const char *k)
-{
+void jw_key(jw_t *w, const char *k) {
     pre_value(w);
     raw_str(w, k);
     putc_(w, ':');
-    w->after_key = true;
+    flag(w, JW_F_KEY, true);
 }
 
-void jw_str(jw_t *w, const char *s)
-{
+void jw_str(jw_t *w, const char *s) {
     pre_value(w);
     raw_str(w, s);
-    w->comma = true;
+    flag(w, JW_F_COMMA, true);
 }
 
-static void put_uint(jw_t *w, uint64_t v)
-{
+static void put_uint(jw_t *w, uint64_t v) {
     char tmp[20];
-    int n = 0;
+    int  n = 0;
     do {
         tmp[n++] = (char)('0' + v % 10);
         v /= 10;
@@ -101,8 +109,7 @@ static void put_uint(jw_t *w, uint64_t v)
     }
 }
 
-void jw_int(jw_t *w, int64_t v)
-{
+void jw_int(jw_t *w, int64_t v) {
     pre_value(w);
     if (v < 0) {
         putc_(w, '-');
@@ -110,18 +117,17 @@ void jw_int(jw_t *w, int64_t v)
     } else {
         put_uint(w, (uint64_t)v);
     }
-    w->comma = true;
+    flag(w, JW_F_COMMA, true);
 }
 
-void jw_bool(jw_t *w, bool v)
-{
+void jw_bool(jw_t *w, bool v) {
     pre_value(w);
-    if (v) put(w, "true", 4); else put(w, "false", 5);
-    w->comma = true;
+    if (v) put(w, "true", 4);
+    else put(w, "false", 5);
+    flag(w, JW_F_COMMA, true);
 }
 
-void jw_fixed(jw_t *w, int32_t v, int decimals)
-{
+void jw_fixed(jw_t *w, int32_t v, int decimals) {
     pre_value(w);
     uint32_t a;
     if (v < 0) {
@@ -142,53 +148,47 @@ void jw_fixed(jw_t *w, int32_t v, int decimals)
             putc_(w, (char)('0' + (frac / s) % 10));
         }
     }
-    w->comma = true;
+    flag(w, JW_F_COMMA, true);
 }
 
-void jw_hex(jw_t *w, const uint8_t *p, size_t n)
-{
+void jw_hex(jw_t *w, const uint8_t *p, size_t n) {
     static const char hex[] = "0123456789abcdef";
     pre_value(w);
     putc_(w, '"');
     for (size_t i = 0; i < n; i++) {
-        char e[2] = { hex[p[i] >> 4], hex[p[i] & 0xf] };
+        char e[2] = {hex[p[i] >> 4], hex[p[i] & 0xf]};
         put(w, e, 2);
     }
     putc_(w, '"');
-    w->comma = true;
+    flag(w, JW_F_COMMA, true);
 }
 
 /* ------------------------------------------------------------------ */
 /* Reader                                                              */
 
-bool jr_parse(jr_t *r, const char *js, size_t len, jsmntok_t *toks, int max)
-{
+bool jr_parse(jr_t *r, const char *js, size_t len, jsmntok_t *toks, int max) {
     jsmn_parser p;
     jsmn_init(&p);
     int n = jsmn_parse(&p, js, len, toks, (unsigned)max);
     r->js = js;
-    r->t = toks;
-    r->n = n > 0 ? n : 0;
+    r->t  = toks;
+    r->n  = n > 0 ? n : 0;
     return n > 0;
 }
 
-int jr_skip(const jr_t *r, int i)
-{
+int jr_skip(const jr_t *r, int i) {
     int end = r->t[i].end;
-    for (i++; i < r->n && r->t[i].start < end; i++) {
-    }
+    for (i++; i < r->n && r->t[i].start < end; i++) {}
     return i;
 }
 
-static bool tok_eq(const jr_t *r, int i, const char *s)
-{
+static bool tok_eq(const jr_t *r, int i, const char *s) {
     const jsmntok_t *t = &r->t[i];
-    size_t n = (size_t)(t->end - t->start);
+    size_t           n = (size_t)(t->end - t->start);
     return t->type == JSMN_STRING && strlen(s) == n && memcmp(r->js + t->start, s, n) == 0;
 }
 
-int jr_find(const jr_t *r, int obj, const char *key)
-{
+int jr_find(const jr_t *r, int obj, const char *key) {
     if (obj < 0 || obj >= r->n || r->t[obj].type != JSMN_OBJECT) {
         return -1;
     }
@@ -202,38 +202,38 @@ int jr_find(const jr_t *r, int obj, const char *key)
     return -1;
 }
 
-bool jr_is_obj(const jr_t *r, int i) { return i >= 0 && i < r->n && r->t[i].type == JSMN_OBJECT; }
-bool jr_is_arr(const jr_t *r, int i) { return i >= 0 && i < r->n && r->t[i].type == JSMN_ARRAY; }
+bool       jr_is_obj(const jr_t *r, int i) { return i >= 0 && i < r->n && r->t[i].type == JSMN_OBJECT; }
+bool       jr_is_arr(const jr_t *r, int i) { return i >= 0 && i < r->n && r->t[i].type == JSMN_ARRAY; }
 
-static int hexval(char c)
-{
+static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
 
-bool jr_str(const jr_t *r, int i, char *dst, size_t cap)
-{
+bool jr_str(const jr_t *r, int i, char *dst, size_t cap) {
     if (i < 0 || i >= r->n || r->t[i].type != JSMN_STRING || cap == 0) {
         return false;
     }
     const char *s = r->js + r->t[i].start;
     const char *e = r->js + r->t[i].end;
-    size_t n = 0;
+    size_t      n = 0;
     while (s < e) {
         char c = *s++;
         if (c == '\\') {
             if (s >= e) return false;
             char x = *s++;
             switch (x) {
-            case '"': case '\\': case '/': c = x; break;
-            case 'b': c = '\b'; break;
-            case 'f': c = '\f'; break;
-            case 'n': c = '\n'; break;
-            case 'r': c = '\r'; break;
-            case 't': c = '\t'; break;
-            case 'u': {
+            case '"':
+            case '\\':
+            case '/':  c = x; break;
+            case 'b':  c = '\b'; break;
+            case 'f':  c = '\f'; break;
+            case 'n':  c = '\n'; break;
+            case 'r':  c = '\r'; break;
+            case 't':  c = '\t'; break;
+            case 'u':  {
                 /* Only \u00XX (Latin-1 range as raw byte) is supported. */
                 if (e - s < 4 || s[0] != '0' || s[1] != '0') return false;
                 int hi = hexval(s[2]), lo = hexval(s[3]);
@@ -242,8 +242,7 @@ bool jr_str(const jr_t *r, int i, char *dst, size_t cap)
                 s += 4;
                 break;
             }
-            default:
-                return false;
+            default: return false;
             }
         }
         if (n + 1 >= cap) {
@@ -255,14 +254,13 @@ bool jr_str(const jr_t *r, int i, char *dst, size_t cap)
     return true;
 }
 
-bool jr_fixed(const jr_t *r, int i, int decimals, int32_t *out)
-{
+bool jr_fixed(const jr_t *r, int i, int decimals, int32_t *out) {
     if (i < 0 || i >= r->n || r->t[i].type != JSMN_PRIMITIVE) {
         return false;
     }
-    const char *s = r->js + r->t[i].start;
-    const char *e = r->js + r->t[i].end;
-    bool neg = false;
+    const char *s   = r->js + r->t[i].start;
+    const char *e   = r->js + r->t[i].end;
+    bool        neg = false;
     if (s < e && *s == '-') {
         neg = true;
         s++;
@@ -300,8 +298,7 @@ bool jr_fixed(const jr_t *r, int i, int decimals, int32_t *out)
     return true;
 }
 
-bool jr_int(const jr_t *r, int i, int32_t *out)
-{
+bool jr_int(const jr_t *r, int i, int32_t *out) {
     if (i < 0 || i >= r->n || r->t[i].type != JSMN_PRIMITIVE) {
         return false;
     }
@@ -311,13 +308,12 @@ bool jr_int(const jr_t *r, int i, int32_t *out)
     return jr_fixed(r, i, 0, out);
 }
 
-bool jr_u64(const jr_t *r, int i, uint64_t *out)
-{
+bool jr_u64(const jr_t *r, int i, uint64_t *out) {
     if (i < 0 || i >= r->n || r->t[i].type != JSMN_PRIMITIVE) {
         return false;
     }
     uint64_t v = 0;
-    int n = 0;
+    int      n = 0;
     for (int k = r->t[i].start; k < r->t[i].end; k++, n++) {
         char c = r->js[k];
         if (c < '0' || c > '9' || n >= 19) return false;
@@ -328,14 +324,19 @@ bool jr_u64(const jr_t *r, int i, uint64_t *out)
     return true;
 }
 
-bool jr_bool(const jr_t *r, int i, bool *out)
-{
+bool jr_bool(const jr_t *r, int i, bool *out) {
     if (i < 0 || i >= r->n || r->t[i].type != JSMN_PRIMITIVE) {
         return false;
     }
     const char *s = r->js + r->t[i].start;
-    int n = r->t[i].end - r->t[i].start;
-    if (n == 4 && memcmp(s, "true", 4) == 0) { *out = true; return true; }
-    if (n == 5 && memcmp(s, "false", 5) == 0) { *out = false; return true; }
+    int         n = r->t[i].end - r->t[i].start;
+    if (n == 4 && memcmp(s, "true", 4) == 0) {
+        *out = true;
+        return true;
+    }
+    if (n == 5 && memcmp(s, "false", 5) == 0) {
+        *out = false;
+        return true;
+    }
     return false;
 }
