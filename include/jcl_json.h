@@ -42,12 +42,11 @@ void                 jw_bool(jw_t *w, bool v);
 void                 jw_fixed(jw_t *w, int32_t v, int decimals);  /* v / 10^decimals */
 void                 jw_hex(jw_t *w, const uint8_t *p, size_t n); /* "0a1b..." */
 
-/* clang-format off */
-static inline void jw_kstr(jw_t *w, const char *k, const char *v)       { jw_key(w, k); jw_str(w, v); }
-static inline void jw_kint(jw_t *w, const char *k, int64_t v)           { jw_key(w, k); jw_int(w, v); }
-static inline void jw_kbool(jw_t *w, const char *k, bool v)             { jw_key(w, k); jw_bool(w, v); }
-static inline void jw_kfixed(jw_t *w, const char *k, int32_t v, int dec) { jw_key(w, k); jw_fixed(w, v, dec); }
-/* clang-format on */
+/* Key and value: jw_key() then the value. */
+void                 jw_kstr(jw_t *w, const char *k, const char *v);
+void                 jw_kint(jw_t *w, const char *k, int64_t v);
+void                 jw_kbool(jw_t *w, const char *k, bool v);
+void                 jw_kfixed(jw_t *w, const char *k, int32_t v, int dec);
 
 /* The output overflowed (nothing past the overflow was written). */
 static inline bool   jw_failed(const jw_t *w) { return w->flags & JW_F_ERR; }

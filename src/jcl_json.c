@@ -13,17 +13,27 @@ static inline void flag(jw_t *w, uint8_t f, bool on) {
     else w->flags &= (uint8_t)~f;
 }
 
-static void put(jw_t *w, const char *s, size_t n) {
+/* Appends n bytes (terminated) and returns where they go, or NULL (and the
+ * error flag) if they don't fit. */
+static char *grow(jw_t *w, size_t n) {
     if (jw_failed(w)) {
-        return;
+        return NULL;
     }
     if (n > (size_t)(w->cap - w->len - 1)) {
         w->flags |= JW_F_ERR;
-        return;
+        return NULL;
     }
-    memcpy(w->buf + w->len, s, n);
+    char *p = w->buf + w->len;
     w->len += n;
-    w->buf[w->len] = '\0';
+    p[n] = '\0';
+    return p;
+}
+
+static void put(jw_t *w, const char *s, size_t n) {
+    char *p = grow(w, n);
+    if (p) {
+        memcpy(p, s, n);
+    }
 }
 
 static void putc_(jw_t *w, char c) { put(w, &c, 1); }
@@ -66,28 +76,41 @@ void jw_arr_end(jw_t *w) {
     flag(w, JW_F_COMMA, true);
 }
 
-static void raw_str(jw_t *w, const char *s) {
-    static const char hex[] = "0123456789abcdef";
+static const char k_hex[] = "0123456789abcdef";
+
+/* Quoted string; runs of plain characters go out in one piece. */
+static void       raw_str(jw_t *w, const char *s) {
     putc_(w, '"');
-    for (; *s; s++) {
+    for (const char *run = s;; s++) {
         unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            char e[2] = {'\\', (char)c};
-            put(w, e, 2);
-        } else if (c < 0x20) {
-            char e[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf]};
-            put(w, e, 6);
-        } else {
-            putc_(w, (char)c);
+        if (c >= 0x20 && c != '"' && c != '\\') {
+            continue;
         }
+        put(w, run, (size_t)(s - run));
+        if (!c) {
+            break;
+        }
+        char e[6] = {'\\', 'u', '0', '0', k_hex[c >> 4], k_hex[c & 0xf]};
+        if (c == '"' || c == '\\') {
+            e[1] = (char)c;
+            put(w, e, 2);
+        } else {
+            put(w, e, 6);
+        }
+        run = s + 1;
     }
     putc_(w, '"');
 }
 
-void jw_key(jw_t *w, const char *k) {
+/* "k": (the value follows) */
+static void key_(jw_t *w, const char *k) {
     pre_value(w);
     raw_str(w, k);
     putc_(w, ':');
+}
+
+void jw_key(jw_t *w, const char *k) {
+    key_(w, k);
     flag(w, JW_F_KEY, true);
 }
 
@@ -97,69 +120,114 @@ void jw_str(jw_t *w, const char *s) {
     flag(w, JW_F_COMMA, true);
 }
 
-static void put_uint(jw_t *w, uint64_t v) {
-    char tmp[20];
-    int  n = 0;
-    do {
-        tmp[n++] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    while (n) {
-        putc_(w, tmp[--n]);
+/* Decimal digits of v ending at end; returns where they start. 64-bit
+ * division is a libgcc call: one per 9 digits, the rest is 32-bit. */
+static char *fmt_uint(char *end, uint64_t v) {
+    while (v > UINT32_MAX) {
+        uint64_t q = v / 1000000000u;
+        uint32_t r = (uint32_t)(v - q * 1000000000u);
+        for (int i = 0; i < 9; i++) {
+            *--end = (char)('0' + r % 10);
+            r /= 10;
+        }
+        v = q;
     }
+    uint32_t u = (uint32_t)v;
+    do {
+        *--end = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    return end;
+}
+
+static void int_(jw_t *w, int64_t v) {
+    char  tmp[21];
+    char *end = tmp + sizeof(tmp);
+    char *p   = fmt_uint(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
+    if (v < 0) {
+        *--p = '-';
+    }
+    put(w, p, (size_t)(end - p));
 }
 
 void jw_int(jw_t *w, int64_t v) {
     pre_value(w);
-    if (v < 0) {
-        putc_(w, '-');
-        put_uint(w, (uint64_t)(-(v + 1)) + 1);
-    } else {
-        put_uint(w, (uint64_t)v);
-    }
+    int_(w, v);
     flag(w, JW_F_COMMA, true);
 }
 
 void jw_bool(jw_t *w, bool v) {
     pre_value(w);
-    if (v) put(w, "true", 4);
-    else put(w, "false", 5);
+    put(w, v ? "true" : "false", v ? 4 : 5);
     flag(w, JW_F_COMMA, true);
 }
 
-void jw_fixed(jw_t *w, int32_t v, int decimals) {
-    pre_value(w);
-    uint32_t a;
-    if (v < 0) {
-        putc_(w, '-');
-        a = (uint32_t)(-(int64_t)v);
-    } else {
-        a = (uint32_t)v;
-    }
+static void fixed_(jw_t *w, int32_t v, int decimals) {
+    uint32_t a     = v < 0 ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
     uint32_t scale = 1;
     for (int i = 0; i < decimals; i++) {
         scale *= 10;
     }
-    put_uint(w, a / scale);
+    char  tmp[24]; /* "-4294967295.999999999" at most */
+    char *end = tmp + sizeof(tmp), *p = end;
     if (decimals > 0) {
-        putc_(w, '.');
         uint32_t frac = a % scale;
         for (uint32_t s = scale / 10; s; s /= 10) {
-            putc_(w, (char)('0' + (frac / s) % 10));
+            *--p = (char)('0' + frac % 10);
+            frac /= 10;
         }
+        *--p = '.';
     }
+    p = fmt_uint(p, a / scale);
+    if (v < 0) {
+        *--p = '-';
+    }
+    put(w, p, (size_t)(end - p));
+}
+
+void jw_fixed(jw_t *w, int32_t v, int decimals) {
+    pre_value(w);
+    fixed_(w, v, decimals);
+    flag(w, JW_F_COMMA, true);
+}
+
+/* Key and value in one call (the most common use). */
+
+void jw_kstr(jw_t *w, const char *k, const char *v) {
+    key_(w, k);
+    raw_str(w, v);
+    flag(w, JW_F_COMMA, true);
+}
+
+void jw_kint(jw_t *w, const char *k, int64_t v) {
+    key_(w, k);
+    int_(w, v);
+    flag(w, JW_F_COMMA, true);
+}
+
+void jw_kbool(jw_t *w, const char *k, bool v) {
+    key_(w, k);
+    put(w, v ? "true" : "false", v ? 4 : 5);
+    flag(w, JW_F_COMMA, true);
+}
+
+void jw_kfixed(jw_t *w, const char *k, int32_t v, int dec) {
+    key_(w, k);
+    fixed_(w, v, dec);
     flag(w, JW_F_COMMA, true);
 }
 
 void jw_hex(jw_t *w, const uint8_t *p, size_t n) {
-    static const char hex[] = "0123456789abcdef";
     pre_value(w);
-    putc_(w, '"');
-    for (size_t i = 0; i < n; i++) {
-        char e[2] = {hex[p[i] >> 4], hex[p[i] & 0xf]};
-        put(w, e, 2);
+    char *o = grow(w, 2 * n + 2);
+    if (o) {
+        *o++ = '"';
+        for (size_t i = 0; i < n; i++) {
+            *o++ = k_hex[p[i] >> 4];
+            *o++ = k_hex[p[i] & 0xf];
+        }
+        *o = '"';
     }
-    putc_(w, '"');
     flag(w, JW_F_COMMA, true);
 }
 
